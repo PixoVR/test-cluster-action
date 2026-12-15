@@ -62,7 +62,7 @@ outputs:
     description: 'Path to the Google Cloud credentials file'
     value: ${{ steps.gcloud.outputs.gcp-credentials-file || steps.gcs-emulator.outputs.gcp-credentials-file }}
   storage-emulator-host:
-    description: 'STORAGE_EMULATOR_HOST for processes on the runner when gcs-emulator is enabled'
+    description: 'STORAGE_EMULATOR_HOST for processes on the runner when gcs-emulator is enabled (same host the cluster uses)'
     value: ${{ steps.gcs-emulator.outputs.storage-emulator-host }}
 
 runs:
@@ -88,15 +88,16 @@ runs:
       if: ${{ inputs.gcs-emulator == 'true' }}
       shell: bash
       run: |
+        echo "127.0.0.1 host.k3d.internal" | sudo tee -a /etc/hosts
         docker run -d --name fake-gcs -p 4443:4443 "${EMULATOR_IMAGE}" \
           -scheme http -port 4443 -backend memory \
-          -public-host localhost:4443 -external-url http://host.k3d.internal:4443
+          -public-host host.k3d.internal:4443 -external-url http://host.k3d.internal:4443
         for _ in $(seq 1 30); do
-          curl -sf http://localhost:4443/storage/v1/b >/dev/null && break
+          curl -sf http://host.k3d.internal:4443/storage/v1/b >/dev/null && break
           sleep 1
         done
         if [[ -n "${GCS_BUCKET_NAME}" ]]; then
-          curl -sf -X POST "http://localhost:4443/storage/v1/b?project=test-project" \
+          curl -sf -X POST "http://host.k3d.internal:4443/storage/v1/b?project=test-project" \
             -H "Content-Type: application/json" -d "{\"name\":\"${GCS_BUCKET_NAME}\"}"
         fi
         openssl genrsa -out "${RUNNER_TEMP}/signing-key.pem" 2048
@@ -110,7 +111,7 @@ runs:
           token_uri: "https://oauth2.googleapis.com/token"
         }' > "${GOOGLE_JSON_KEY_PATH}"
         echo "gcp-credentials-file=${GOOGLE_JSON_KEY_PATH}" >> $GITHUB_OUTPUT
-        echo "storage-emulator-host=http://localhost:4443" >> $GITHUB_OUTPUT
+        echo "storage-emulator-host=http://host.k3d.internal:4443" >> $GITHUB_OUTPUT
       env:
         EMULATOR_IMAGE: ${{ inputs.gcs-emulator-image }}
         GCS_BUCKET_NAME: ${{ inputs.gcs-bucket-name }}
@@ -162,6 +163,25 @@ runs:
         CLUSTER_NAME: ${{ inputs.cluster-name }}
         NAMESPACE: ${{ inputs.namespace }}
         SA_NAME: ${{ inputs.sa-name }}
+
+    - name: Wait for host.k3d.internal in cluster DNS
+      if: ${{ inputs.gcs-emulator == 'true' }}
+      shell: bash
+      run: |
+        kubectl run dns-check --image=busybox:1.37 --restart=Never -n ${NAMESPACE} -- sleep 600
+        kubectl wait --for=condition=ready pod/dns-check -n ${NAMESPACE} --timeout=120s
+        for i in $(seq 1 60); do
+          if kubectl exec dns-check -n ${NAMESPACE} -- nslookup host.k3d.internal >/dev/null 2>&1; then
+            echo "host.k3d.internal resolves in the cluster."
+            break
+          fi
+          echo "  Attempt $i/60 - host.k3d.internal not resolvable yet, retrying in 5s..."
+          sleep 5
+        done
+        kubectl exec dns-check -n ${NAMESPACE} -- nslookup host.k3d.internal
+        kubectl delete pod dns-check -n ${NAMESPACE} --wait=false
+      env:
+        NAMESPACE: ${{ inputs.namespace }}
 
     - name: Install Redis
       if: ${{ inputs.redis == 'true' }}
@@ -219,7 +239,10 @@ runs:
         
         EXTRA_ARGS=()
         if [[ "${GCS_EMULATOR}" == "true" ]]; then
-          EXTRA_ARGS+=(--set 'executor.env[0].name=STORAGE_EMULATOR_HOST' --set 'executor.env[0].value=http://host.k3d.internal:4443')
+          EXTRA_ARGS+=(
+            --set 'executor.env[0].name=STORAGE_EMULATOR_HOST' --set 'executor.env[0].value=http://host.k3d.internal:4443'
+            --set 'server.extraEnv[0].name=STORAGE_EMULATOR_HOST' --set 'server.extraEnv[0].value=http://host.k3d.internal:4443'
+          )
         fi
 
         helm upgrade --install argo-workflows argo/argo-workflows \

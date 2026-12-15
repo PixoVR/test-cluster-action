@@ -90,8 +90,10 @@ runs:
       run: |
         echo "127.0.0.1 host.k3d.internal" | sudo tee -a /etc/hosts
         if [[ -n "${http_proxy:-}${HTTP_PROXY:-}${https_proxy:-}${HTTPS_PROXY:-}" ]]; then
-          echo "NO_PROXY=${NO_PROXY:+${NO_PROXY},}host.k3d.internal" >> $GITHUB_ENV
-          echo "no_proxy=${no_proxy:+${no_proxy},}host.k3d.internal" >> $GITHUB_ENV
+          upper="${NO_PROXY:-${no_proxy:-}}"
+          lower="${no_proxy:-${NO_PROXY:-}}"
+          echo "NO_PROXY=${upper:+${upper},}host.k3d.internal" >> $GITHUB_ENV
+          echo "no_proxy=${lower:+${lower},}host.k3d.internal" >> $GITHUB_ENV
         fi
         docker run -d --name fake-gcs -p 4443:4443 "${EMULATOR_IMAGE}" \
           -scheme http -port 4443 -backend memory \

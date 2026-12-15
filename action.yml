@@ -40,6 +40,14 @@ inputs:
   gcs-bucket-name:
     required: false
     type: string
+  gcs-emulator:
+    description: 'Run fake-gcs-server instead of real GCS; gcp-credentials is ignored'
+    required: false
+    type: boolean
+  gcs-emulator-image:
+    required: false
+    type: string
+    default: 'fsouza/fake-gcs-server:1.56.1@sha256:797ce226d62f947c009dc40246b30cfb456b8473d8241407f9d6f2c04e4d69ef'
 outputs:
   cluster-name:
     description: 'Name of the test cluster'
@@ -52,7 +60,10 @@ outputs:
     value: ${{ steps.cluster.outputs.sa-name }}
   gcp-credentials-file:
     description: 'Path to the Google Cloud credentials file'
-    value: ${{ steps.gcloud.outputs.gcp-credentials-file }}
+    value: ${{ steps.gcloud.outputs.gcp-credentials-file || steps.gcs-emulator.outputs.gcp-credentials-file }}
+  storage-emulator-host:
+    description: 'STORAGE_EMULATOR_HOST for processes on the runner when gcs-emulator is enabled'
+    value: ${{ steps.gcs-emulator.outputs.storage-emulator-host }}
 
 runs:
   using: composite
@@ -72,9 +83,42 @@ runs:
         chmod 700 get_helm.sh
         ./get_helm.sh
 
+    - id: gcs-emulator
+      name: Start GCS emulator
+      if: ${{ inputs.gcs-emulator == 'true' }}
+      shell: bash
+      run: |
+        docker run -d --name fake-gcs -p 4443:4443 "${EMULATOR_IMAGE}" \
+          -scheme http -port 4443 -backend memory \
+          -public-host localhost:4443 -external-url http://host.k3d.internal:4443
+        for _ in $(seq 1 30); do
+          curl -sf http://localhost:4443/storage/v1/b >/dev/null && break
+          sleep 1
+        done
+        if [[ -n "${GCS_BUCKET_NAME}" ]]; then
+          curl -sf -X POST "http://localhost:4443/storage/v1/b?project=test-project" \
+            -H "Content-Type: application/json" -d "{\"name\":\"${GCS_BUCKET_NAME}\"}"
+        fi
+        openssl genrsa -out "${RUNNER_TEMP}/signing-key.pem" 2048
+        jq -n --rawfile key "${RUNNER_TEMP}/signing-key.pem" '{
+          type: "service_account",
+          project_id: "test-project",
+          private_key_id: "0",
+          private_key: $key,
+          client_email: "ci-dummy@test-project.iam.gserviceaccount.com",
+          client_id: "0",
+          token_uri: "https://oauth2.googleapis.com/token"
+        }' > "${GOOGLE_JSON_KEY_PATH}"
+        echo "gcp-credentials-file=${GOOGLE_JSON_KEY_PATH}" >> $GITHUB_OUTPUT
+        echo "storage-emulator-host=http://localhost:4443" >> $GITHUB_OUTPUT
+      env:
+        EMULATOR_IMAGE: ${{ inputs.gcs-emulator-image }}
+        GCS_BUCKET_NAME: ${{ inputs.gcs-bucket-name }}
+        GOOGLE_JSON_KEY_PATH: '/home/runner/google-key.json'
+
     - id: gcloud
       name: Setup Google Cloud SDK
-      if: ${{ inputs.gcp-credentials != '' }}
+      if: ${{ inputs.gcp-credentials != '' && inputs.gcs-emulator != 'true' }}
       shell: bash
       run: |
         echo "${GOOGLE_JSON_KEY_CONTENTS}" > ${GOOGLE_JSON_KEY_PATH}
@@ -173,12 +217,30 @@ runs:
         helm repo add argo https://argoproj.github.io/argo-helm
         helm repo update
         
+        EXTRA_ARGS=()
+        if [[ "${GCS_EMULATOR}" == "true" ]]; then
+          EXTRA_ARGS+=(--set 'executor.env[0].name=STORAGE_EMULATOR_HOST' --set 'executor.env[0].value=http://host.k3d.internal:4443')
+        fi
+
         helm upgrade --install argo-workflows argo/argo-workflows \
           --namespace argo-workflows \
           --create-namespace \
-          --version 0.22.15
+          --version 0.22.15 \
+          "${EXTRA_ARGS[@]}"
 
-        if [[ -n "${GOOGLE_JSON_KEY}" ]]; then
+        if [[ "${GCS_EMULATOR}" == "true" && -n "${GCS_BUCKET_NAME}" ]]; then
+          kubectl apply -n ${NAMESPACE} -f - <<EOF
+        apiVersion: v1
+        kind: ConfigMap
+        metadata:
+          name: artifact-repositories
+        data:
+          gcs-artifact-repository: |
+            gcs:
+              bucket: ${GCS_BUCKET_NAME}
+              path: artifacts
+        EOF
+        elif [[ -n "${GOOGLE_JSON_KEY}" ]]; then
           kubectl create secret generic google-credentials --from-literal=credentials="${GOOGLE_JSON_KEY}" -n ${NAMESPACE}
           if [[ -n "${GCS_BUCKET_NAME}" ]]; then
             kubectl apply -n ${NAMESPACE} -f - <<EOF
@@ -198,7 +260,8 @@ runs:
           fi
         fi
       env:
-        GOOGLE_JSON_KEY: ${{ inputs.gcp-credentials }}
+        GOOGLE_JSON_KEY: ${{ inputs.gcs-emulator != 'true' && inputs.gcp-credentials || '' }}
+        GCS_EMULATOR: ${{ inputs.gcs-emulator }}
         GCS_BUCKET_NAME: ${{ inputs.gcs-bucket-name }}
         NAMESPACE: ${{ inputs.namespace }}
 
